@@ -1,5 +1,6 @@
+import asyncio
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime
 
 from fastapi import WebSocket
 
@@ -30,7 +31,8 @@ class ConnectionManager:
         self.waiting: dict[str, dict[str, Peer]] = {}
         self.settings: dict[str, dict] = {}
         self.kicked: dict[str, set[str]] = {}
-        self.sessions: dict[str, datetime] = {}
+        self.deadlines: dict[str, datetime] = {}
+        self.timers: dict[str, asyncio.Task] = {}
 
     # ---- people in the room ----
     def members(self, code: str) -> list[Peer]:
@@ -40,8 +42,6 @@ class ConnectionManager:
         return peer_id in self.rooms.get(code, {})
 
     def add(self, code: str, peer: Peer) -> None:
-        if code not in self.rooms:
-            self.sessions[code] = datetime.now(timezone.utc)
         self.rooms.setdefault(code, {})[peer.peer_id] = peer
 
     def remove(self, code: str, peer_id: str) -> None:
@@ -52,7 +52,10 @@ class ConnectionManager:
         if not room:
             del self.rooms[code]
             self.settings.pop(code, None)
-            self.sessions.pop(code, None)
+            self.deadlines.pop(code, None)
+            timer = self.timers.pop(code, None)
+            if timer:
+                timer.cancel()
 
     # ---- waiting room ----
     def add_waiting(self, code: str, peer: Peer) -> None:

@@ -27,6 +27,8 @@ class Room(Base):
     chat_enabled:Mapped[bool] = mapped_column(Boolean, default=True, server_default="true")
     audience_mic:Mapped[bool] = mapped_column(Boolean, default=True, server_default="true")
     audience_cam:Mapped[bool] = mapped_column(Boolean, default=True, server_default="true")
+    started_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    ended_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda:datetime.now(timezone.utc))
     
     host: Mapped["User"] = relationship()

@@ -7,6 +7,7 @@ from ..database import get_db
 from ..deps import get_current_user
 from ..models import Room, User
 from ..schemas import RoomCreate, RoomOut, RoomPublic
+from datetime import datetime, timezone, timedelta
 
 router = APIRouter(prefix="/rooms", tags=["rooms"])
 
@@ -27,7 +28,19 @@ def create_room(
     while db.scalar(select(Room).where(Room.code == code)):
         code = generate_room_code()
         
-    room = Room(code=code, title = data.title, host_id = user.id, scheduled_at = data.scheduled_at)
+    # room = Room(code=code, title = data.title, host_id = user.id, scheduled_at = data.scheduled_at)
+    # db.add(room)
+    # db.commit()
+    # db.refresh(room)
+    # return room
+    scheduled = data.scheduled_at
+    if scheduled is not None:
+        if scheduled.tzinfo is None:
+            scheduled = scheduled.replace(tzinfo=timezone.utc)
+        if scheduled < datetime.now(timezone.utc) - timedelta(minutes=1):
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, "Scheduled time must be in the future")
+
+    room = Room(code=code, title=data.title, host_id=user.id, scheduled_at=scheduled)
     db.add(room)
     db.commit()
     db.refresh(room)

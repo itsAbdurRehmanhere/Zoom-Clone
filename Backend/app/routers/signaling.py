@@ -2,12 +2,14 @@ import asyncio
 import hashlib
 import re
 import uuid
+from datetime import datetime, timedelta, timezone
 
 import jwt
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from sqlalchemy import or_, select
 
 from ..database import SessionLocal
+from ..meeting import MEETING_MINUTES, is_ended
 from ..models import Message, Room, User
 from ..security import decode_access_token
 from ..ws_manager import ConnectionManager, Peer
@@ -34,6 +36,8 @@ def load_room(code: str) -> dict | None:
             "id": room.id,
             "host_id": room.host_id,
             "settings": {k: getattr(room, k) for k in SETTING_KEYS},
+            "scheduled_at": room.scheduled_at,
+            "ended": is_ended(room),
         }
 
 
@@ -66,22 +70,9 @@ def message_to_dict(m: Message) -> dict:
     }
 
 
-# def load_history(room_id: int, key: str, is_host: bool) -> list[dict]:
-#     with SessionLocal() as db:
-#         stmt = select(Message).where(Message.room_id == room_id)
-#         if not is_host:
-#             stmt = stmt.where(
-#                 or_(Message.private_to_host.is_(False), Message.sender_key == key)
-#             )
-#         stmt = stmt.order_by(Message.id.desc()).limit(HISTORY_LIMIT)
-#         return [message_to_dict(m) for m in reversed(db.scalars(stmt).all())]
-    
-    
-def load_history(room_id: int, key: str, is_host: bool, since) -> list[dict]:
+def load_history(room_id: int, key: str, is_host: bool) -> list[dict]:
     with SessionLocal() as db:
-        stmt = select(Message).where(
-            Message.room_id == room_id, Message.created_at >= since
-        )
+        stmt = select(Message).where(Message.room_id == room_id)
         if not is_host:
             stmt = stmt.where(
                 or_(Message.private_to_host.is_(False), Message.sender_key == key)
@@ -118,6 +109,43 @@ def save_settings(room_id: int, changes: dict) -> None:
         db.commit()
 
 
+def start_meeting(room_id: int) -> datetime:
+    """Stamp the start time the first time anyone gets in; later calls just read it."""
+    with SessionLocal() as db:
+        room = db.get(Room, room_id)
+        if room.started_at is None:
+            room.started_at = datetime.now(timezone.utc)
+            db.commit()
+            db.refresh(room)
+        return room.started_at
+
+
+def mark_ended(room_id: int) -> None:
+    with SessionLocal() as db:
+        room = db.get(Room, room_id)
+        if room and room.ended_at is None:
+            room.ended_at = datetime.now(timezone.utc)
+            db.commit()
+
+
+async def end_meeting(code: str, room_id: int) -> None:
+    manager.timers.pop(code, None)  # we ARE the timer; don't let remove() cancel us
+    await asyncio.to_thread(mark_ended, room_id)
+    for peer in manager.members(code) + manager.waiting_peers(code):
+        try:
+            await peer.ws.send_json({"type": "meeting_ended"})
+            await peer.ws.close(code=4410)
+        except Exception:
+            pass
+
+
+async def end_when_due(code: str, room_id: int, due: datetime) -> None:
+    delay = (due - datetime.now(timezone.utc)).total_seconds()
+    if delay > 0:
+        await asyncio.sleep(delay)
+    await end_meeting(code, room_id)
+
+
 async def push_waiting(code: str) -> None:
     """Tell the host(s) who is waiting right now."""
     await manager.send_hosts(
@@ -128,12 +156,22 @@ async def push_waiting(code: str) -> None:
 async def admit(code: str, peer: Peer, settings: dict) -> None:
     """Put a peer into the room and send it the `joined` message."""
     settings = manager.settings.setdefault(code, settings)
+
+    if code not in manager.deadlines:
+        started = await asyncio.to_thread(start_meeting, peer.room_id)
+        if code not in manager.deadlines:
+            due = started + timedelta(minutes=MEETING_MINUTES)
+            manager.deadlines[code] = due
+            manager.timers[code] = asyncio.create_task(
+                end_when_due(code, peer.room_id, due)
+            )
+    due = manager.deadlines.get(code)
+
     existing = [p.public() for p in manager.members(code)]
     manager.add(code, peer)
 
-    since = manager.sessions[code]
     history, ice_servers = await asyncio.gather(
-        asyncio.to_thread(load_history, peer.room_id, peer.key, peer.is_host, since),
+        asyncio.to_thread(load_history, peer.room_id, peer.key, peer.is_host),
         asyncio.to_thread(fetch_ice_servers),
     )
     await peer.ws.send_json(
@@ -145,6 +183,8 @@ async def admit(code: str, peer: Peer, settings: dict) -> None:
             "messages": history,
             "settings": settings,
             "ice_servers": ice_servers,
+            "ends_at": due.isoformat() if due else None,
+            "server_now": datetime.now(timezone.utc).isoformat(),
         }
     )
     await manager.broadcast(
@@ -193,6 +233,9 @@ async def room_socket(ws: WebSocket, code: str):
         if not room:
             await ws.close(code=4404)
             return
+        if room["ended"]:
+            await ws.close(code=4410)
+            return
 
         # a token means "logged in"; an invalid token is an error, not a silent guest
         token = first.get("token")
@@ -219,6 +262,12 @@ async def room_socket(ws: WebSocket, code: str):
 
         if manager.is_kicked(code, key):
             await ws.close(code=4405)
+            return
+
+        # scheduled meetings: only the host may come in early
+        scheduled_at = room["scheduled_at"]
+        if scheduled_at and not is_host and datetime.now(timezone.utc) < scheduled_at:
+            await ws.close(code=4409)
             return
 
         name = (first.get("name") or "").strip()[:50] or default_name
@@ -248,6 +297,9 @@ async def room_socket(ws: WebSocket, code: str):
 
         while True:
             msg = await ws.receive_json()
+            if msg.get("type") == "ping":
+                await ws.send_json({"type": "pong"})
+                continue
             if not manager.is_member(code, peer.peer_id):
                 continue  # still waiting: ignore everything they send
 
