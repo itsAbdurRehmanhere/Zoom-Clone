@@ -21,6 +21,7 @@ import { addMessages, clearChat, setMessages, toggleChat } from "./chatSlice";
 import getGuestId from "../../lib/guest";
 import HostPanel from "./HostPanel";
 import useIsMobile from "../../lib/useIsMobile";
+import useCountdown from "../../lib/useCountdown";
 
 const CLOSE_MESSAGES = {
   4401: "Your session expired. Please log in again.",
@@ -29,7 +30,19 @@ const CLOSE_MESSAGES = {
   4405: "You were removed from this meeting by the host.",
   4406: "This meeting is locked by the host.",
   4407: "The host declined your request to join.",
+  4409: "This meeting has not started yet. Please try again at the scheduled time.",
 };
+
+// these mean "don't retry": the server said no on purpose
+const FATAL_CODES = new Set([4400, 4401, 4403, 4404, 4405, 4406, 4407, 4409]);
+// waits between attempts: about 75 seconds in total, enough for a Render cold start
+const RETRY_DELAYS = [1000, 2000, 4000, 8000, 15000, 15000, 15000, 15000];
+
+function formatTime(total) {
+  const m = Math.floor(total / 60);
+  const s = total % 60;
+  return `${m}:${String(s).padStart(2, "0")}`;
+}
 
 export default function Room() {
   const { code } = useParams();
@@ -65,6 +78,11 @@ function CallScreen({ code }) {
   const [waiting, setWaiting] = useState(false);
   const [waitingList, setWaitingList] = useState([]);
   const [facing, setFacing] = useState("user");
+
+  const [timing, setTiming] = useState(null);
+  const [reconnecting, setReconnecting] = useState(false);
+  const secondsLeft = useCountdown(timing?.endsAt, timing?.offset ?? 0);
+  const endedPath = `/room/${code}/ended`;
 
   const signalingRef = useRef(null);
   const managerRef = useRef(null);
@@ -211,82 +229,227 @@ function CallScreen({ code }) {
   // stop sharing if the user leaves the page
   useEffect(() => stopSharing, [stopSharing]);
 
-  useEffect(() => {
+  // useEffect(() => {
+  //   if (!stream && !mediaError) return;
+
+  //   let cancelled = false;
+  //   const signaling = new Signaling(code);
+  //   const manager = new PeerManager({
+  //     signaling,
+  //     localStream: stream,
+  //     onRemoteStream: (peerId, remote) =>
+  //       setRemoteStreams((prev) => ({ ...prev, [peerId]: remote })),
+  //     onConnectionState: (peerId, state) =>
+  //       dispatch(updatePeer({ peer_id: peerId, connectionState: state })),
+  //   });
+  //   signalingRef.current = signaling;
+  //   managerRef.current = manager;
+
+  //   signaling
+  //     .on("peer_joined", ({ peer }) => {
+  //       dispatch(addPeer(peer));
+  //       sendState(); // so the newcomer learns our mic/camera state
+  //     })
+  //     .on("offer", (msg) => manager.handleOffer(msg))
+  //     .on("answer", (msg) => manager.handleAnswer(msg))
+  //     .on("ice", (msg) => manager.addIce(msg.from, msg.candidate))
+  //     .on("peer_state", (msg) =>
+  //       dispatch(
+  //         updatePeer({
+  //           peer_id: msg.peer_id,
+  //           micOn: msg.micOn,
+  //           camOn: msg.camOn,
+  //         }),
+  //       ),
+  //     )
+  //     .on("peer_left", ({ peer_id }) => {
+  //       manager.removePeer(peer_id);
+  //       dispatch(removePeer(peer_id));
+  //       setRemoteStreams((prev) => {
+  //         const next = { ...prev };
+  //         delete next[peer_id];
+  //         return next;
+  //       });
+  //     })
+  //     .on("close", (e) => {
+  //       if (e.code === 4410) navigate(endedPath, { replace: true });
+  //       else setConnectionError(CLOSE_MESSAGES[e.code] || "Connection lost.");
+  //     })
+  //     .on("meeting_ended", () => navigate(endedPath, { replace: true }))
+  //     .on("chat", (msg) => dispatch(addMessages(msg)))
+  //     .on("room_settings", (m) => setRoomSettings(m.settings))
+  //     .on("waiting", () => setWaiting(true))
+  //     .on("waiting_list", (m) => setWaitingList(m.waiting ?? []));
+
+  //   signaling
+  //     .connect({ token, name: settings.displayName, guestId: getGuestId() })
+  //     .then(async (joined) => {
+  //       if (cancelled) return;
+  //       setWaiting(false);
+  //       if (joined.ends_at) {
+  //         setTiming({
+  //           endsAt: Date.parse(joined.ends_at),
+  //           offset: Date.parse(joined.server_now) - Date.now(),
+  //         });
+  //       }
+  //       if (joined.ice_servers) manager.iceServers = joined.ice_servers;
+  //       setIsHost(joined.you?.is_host ?? false);
+  //       setMyKey(joined.you?.key ?? null);
+  //       setRoomSettings(joined.settings ?? null);
+  //       dispatch(setSelf(joined.peer_id));
+  //       dispatch(setPeers(joined.peers));
+  //       dispatch(setMessages(joined.messages ?? []));
+  //       sendState();
+  //       for (const p of joined.peers) await manager.callPeer(p.peer_id);
+  //     })
+  //     .catch((e) => {
+  //       if (cancelled) return;
+  //       if (e?.code === 4410) navigate(endedPath, { replace: true });
+  //       else setConnectionError(CLOSE_MESSAGES[e?.code] || "Could not connect.");
+  //     });
+
+  //   return () => {
+  //     cancelled = true;
+  //     signalingRef.current = null;
+  //     managerRef.current = null;
+  //     signaling.close();
+  //     manager.closeAll();
+  //     dispatch(resetParticipants());
+  //     dispatch(clearChat());
+  //     setRemoteStreams({});
+  //   };
+  // }, [
+  //   stream,
+  //   mediaError,
+  //   code,
+  //   token,
+  //   settings.displayName,
+  //   dispatch,
+  //   sendState,
+  // ]);
+
+    useEffect(() => {
     if (!stream && !mediaError) return;
 
     let cancelled = false;
-    const signaling = new Signaling(code);
-    const manager = new PeerManager({
-      signaling,
-      localStream: stream,
-      onRemoteStream: (peerId, remote) =>
-        setRemoteStreams((prev) => ({ ...prev, [peerId]: remote })),
-      onConnectionState: (peerId, state) =>
-        dispatch(updatePeer({ peer_id: peerId, connectionState: state })),
-    });
-    signalingRef.current = signaling;
-    managerRef.current = manager;
+    let retryTimer = null;
+    let attempt = 0;
 
-    signaling
-      .on("peer_joined", ({ peer }) => {
-        dispatch(addPeer(peer));
-        sendState(); // so the newcomer learns our mic/camera state
-      })
-      .on("offer", (msg) => manager.handleOffer(msg))
-      .on("answer", (msg) => manager.handleAnswer(msg))
-      .on("ice", (msg) => manager.addIce(msg.from, msg.candidate))
-      .on("peer_state", (msg) =>
-        dispatch(
-          updatePeer({
-            peer_id: msg.peer_id,
-            micOn: msg.micOn,
-            camOn: msg.camOn,
-          }),
-        ),
-      )
-      .on("peer_left", ({ peer_id }) => {
-        manager.removePeer(peer_id);
-        dispatch(removePeer(peer_id));
-        setRemoteStreams((prev) => {
-          const next = { ...prev };
-          delete next[peer_id];
-          return next;
-        });
-      })
-      .on("close", (e) =>
-        setConnectionError(CLOSE_MESSAGES[e.code] || "Connection lost."),
-      )
-      .on("chat", (msg) => dispatch(addMessages(msg)))
-      .on("room_settings", (m) => setRoomSettings(m.settings))
-      .on("waiting", () => setWaiting(true))
-      .on("waiting_list", (m) => setWaitingList(m.waiting ?? []));
+    const fail = (message) => {
+      setReconnecting(false);
+      setConnectionError(message);
+    };
 
-    signaling
-      .connect({ token, name: settings.displayName, guestId: getGuestId() })
-      .then(async (joined) => {
-        if (cancelled) return;
-        setWaiting(false);
-        if (joined.ice_servers) manager.iceServers = joined.ice_servers;
-        setIsHost(joined.you?.is_host ?? false);
-        setMyKey(joined.you?.key ?? null);
-        setRoomSettings(joined.settings ?? null);
-        dispatch(setSelf(joined.peer_id));
-        dispatch(setPeers(joined.peers));
-        dispatch(setMessages(joined.messages ?? []));
-        sendState();
-        for (const p of joined.peers) await manager.callPeer(p.peer_id);
-      })
-      .catch((e) => {
-        if (!cancelled)
-          setConnectionError(CLOSE_MESSAGES[e?.code] || "Could not connect.");
+    const scheduleRetry = () => {
+      if (cancelled) return;
+      if (attempt >= RETRY_DELAYS.length) {
+        fail("Connection lost. Please rejoin the meeting.");
+        return;
+      }
+      setReconnecting(true);
+      retryTimer = setTimeout(join, RETRY_DELAYS[attempt++]);
+    };
+
+    function join() {
+      if (cancelled) return;
+
+      const signaling = new Signaling(code);
+      const manager = new PeerManager({
+        signaling,
+        localStream: stream,
+        onRemoteStream: (peerId, remote) =>
+          setRemoteStreams((prev) => ({ ...prev, [peerId]: remote })),
+        onConnectionState: (peerId, state) =>
+          dispatch(updatePeer({ peer_id: peerId, connectionState: state })),
       });
+      signalingRef.current = signaling;
+      managerRef.current = manager;
+
+      signaling
+        .on("peer_joined", ({ peer }) => {
+          dispatch(addPeer(peer));
+          sendState(); // so the newcomer learns our mic/camera state
+        })
+        .on("offer", (msg) => manager.handleOffer(msg))
+        .on("answer", (msg) => manager.handleAnswer(msg))
+        .on("ice", (msg) => manager.addIce(msg.from, msg.candidate))
+        .on("peer_state", (msg) =>
+          dispatch(
+            updatePeer({
+              peer_id: msg.peer_id,
+              micOn: msg.micOn,
+              camOn: msg.camOn,
+            }),
+          ),
+        )
+        .on("peer_left", ({ peer_id }) => {
+          manager.removePeer(peer_id);
+          dispatch(removePeer(peer_id));
+          setRemoteStreams((prev) => {
+            const next = { ...prev };
+            delete next[peer_id];
+            return next;
+          });
+        })
+        .on("close", (e) => {
+          if (cancelled || signalingRef.current !== signaling) return; // old socket
+          if (e.code === 4410) {
+            navigate(endedPath, { replace: true });
+            return;
+          }
+          if (FATAL_CODES.has(e.code)) {
+            fail(CLOSE_MESSAGES[e.code] || "Connection lost.");
+            return;
+          }
+          // network drop or server restart: throw away the peer connections and rejoin
+          manager.closeAll();
+          dispatch(resetParticipants());
+          setRemoteStreams({});
+          scheduleRetry();
+        })
+        .on("meeting_ended", () => navigate(endedPath, { replace: true }))
+        .on("chat", (msg) => dispatch(addMessages(msg)))
+        .on("room_settings", (m) => setRoomSettings(m.settings))
+        .on("waiting", () => setWaiting(true))
+        .on("waiting_list", (m) => setWaitingList(m.waiting ?? []));
+
+      signaling
+        .connect({ token, name: settings.displayName, guestId: getGuestId() })
+        .then(async (joined) => {
+          if (cancelled || signalingRef.current !== signaling) return;
+          attempt = 0;
+          setReconnecting(false);
+          setWaiting(false);
+          if (joined.ends_at) {
+            setTiming({
+              endsAt: Date.parse(joined.ends_at),
+              offset: Date.parse(joined.server_now) - Date.now(),
+            });
+          }
+          if (joined.ice_servers) manager.iceServers = joined.ice_servers;
+          setIsHost(joined.you?.is_host ?? false);
+          setMyKey(joined.you?.key ?? null);
+          setRoomSettings(joined.settings ?? null);
+          dispatch(setSelf(joined.peer_id));
+          dispatch(setPeers(joined.peers));
+          dispatch(setMessages(joined.messages ?? []));
+          sendState();
+          for (const p of joined.peers) await manager.callPeer(p.peer_id);
+        })
+        .catch(() => {}); // failures are handled by the "close" handler above
+    }
+
+    join();
 
     return () => {
       cancelled = true;
+      clearTimeout(retryTimer);
+      const signaling = signalingRef.current;
+      const manager = managerRef.current;
       signalingRef.current = null;
       managerRef.current = null;
-      signaling.close();
-      manager.closeAll();
+      signaling?.close();
+      manager?.closeAll();
       dispatch(resetParticipants());
       dispatch(clearChat());
       setRemoteStreams({});
@@ -300,7 +463,6 @@ function CallScreen({ code }) {
     dispatch,
     sendState,
   ]);
-
   const copyLink = () =>
     navigator.clipboard.writeText(`${window.location.origin}/room/${code}`);
 
@@ -334,9 +496,21 @@ function CallScreen({ code }) {
 
   return (
     <div className="flex h-dvh flex-col bg-slate-900 text-white">
-      <header className="shrink-0 border-b border-slate-700 px-4 py-2 sm:py-3">
-        <h1 className="truncate font-medium">{room?.title}</h1>
-        <p className="text-xs text-slate-400">{code}</p>
+            <header className="flex shrink-0 items-center justify-between gap-3 border-b border-slate-700 px-4 py-2 sm:py-3">
+        <div className="min-w-0">
+          <h1 className="truncate font-medium">{room?.title}</h1>
+          <p className="text-xs text-slate-400">{code}</p>
+        </div>
+        {secondsLeft !== null && (
+          <span
+            title="Time left in this meeting"
+            className={`shrink-0 rounded-full px-3 py-1 text-xs font-medium tabular-nums ${
+              secondsLeft <= 300 ? "bg-red-600" : "bg-slate-700"
+            }`}
+          >
+            {formatTime(secondsLeft)} left
+          </span>
+        )}
       </header>
 
       {isHost && waitingList.length > 0 && !hostOpen && (

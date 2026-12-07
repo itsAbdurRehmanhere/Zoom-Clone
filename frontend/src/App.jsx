@@ -8,6 +8,7 @@ import Dashboard from "./features/rooms/Dashboard";
 import Room from "./features/call/Room";
 import ProtectedRoute from "./routes/ProtectedRoute";
 import Lobby from "./features/call/Lobby";
+import MeetingEnded from "./features/call/MeetingEnded";
 
 export default function App() {
   const dispatch = useDispatch();
@@ -23,6 +24,7 @@ export default function App() {
       <Route path="/signup" element={<SignupPage />} />
       <Route path="/room/:code/lobby" element={<Lobby />} />
       <Route path="/room/:code" element={<Room />} />
+      <Route path="/room/:code/ended" element={<MeetingEnded />} />
       <Route element={<ProtectedRoute />}>
         <Route path="/" element={<Dashboard />} />
       </Route>

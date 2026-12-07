@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from "react";
 import { useDispatch, useSelector } from "react-redux";
-import { Link, useNavigate, useParams } from "react-router-dom";
 import useLocalMedia, { describeMediaError } from "../../lib/useLocalMedia";
 import { fetchRoom } from "../rooms/roomsSlice";
 import {
@@ -10,11 +9,19 @@ import {
   toggleCam,
   toggleMic,
 } from "./callSettingsSlice";
+import {
+  Link,
+  Navigate,
+  useLocation,
+  useNavigate,
+  useParams,
+} from "react-router-dom";
 
 export default function Lobby() {
   const { code } = useParams();
   const dispatch = useDispatch();
   const navigate = useNavigate();
+  const location = useLocation();
   const videoRef = useRef();
 
   const user = useSelector((state) => state.auth.user);
@@ -60,6 +67,7 @@ export default function Lobby() {
   };
   if (authLoading) return <p className="p-6 text-white">Loading...</p>;
   if (status === "loading") return <p className="p-6 text-white">Loading...</p>;
+  if (room?.ended) return <Navigate to={`/room/${code}/ended`} replace />;
   if (roomError) {
     return (
       <div className="p-6 text-white">
@@ -114,6 +122,21 @@ export default function Lobby() {
                 let you in.
               </p>
             )}
+            {room?.scheduled_at &&
+              !room.started_at &&
+              new Date(room.scheduled_at) > new Date() && (
+                <p className="mt-2 rounded bg-blue-900/60 px-3 py-2 text-sm">
+                  Scheduled for{" "}
+                  {new Date(room.scheduled_at).toLocaleString([], {
+                    dateStyle: "medium",
+                    timeStyle: "short",
+                  })}
+                  . Only the host can join before then.
+                </p>
+              )}
+            <p className="mt-2 text-xs text-slate-500">
+              Meetings last up to 1 hour.
+            </p>
           </div>
 
           <input
