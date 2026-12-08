@@ -110,7 +110,7 @@ export default function Dashboard() {
               </div>
             </div>
           ))} */}
-                    {items.map((room) => {
+            {items.map((room) => {
             const upcoming =
               room.scheduled_at && !room.started_at && new Date(room.scheduled_at) > new Date();
             return (
