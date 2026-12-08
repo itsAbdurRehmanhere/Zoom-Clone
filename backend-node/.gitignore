@@ -16,3 +16,6 @@ npm-debug.log*
 Thumbs.db
 .vscode/
 .idea/
+
+# local MongoDB container config (contains a plain-text password)
+docker-compose.yml
